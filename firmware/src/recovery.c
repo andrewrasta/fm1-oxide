@@ -38,9 +38,6 @@ static void recovery_step(void)
     }
 }
 
-/* The first 50 ms can miss a held OCT- on real FM-1s. Use the full
- * detection window tested by FM-1 SID before starting the instrument. */
-#define RESCUE_KEY_MS 400u
 static int recovery_key(void)
 {
     uint32_t start = fm1_ticks();
@@ -48,7 +45,7 @@ static int recovery_key(void)
     do {
         fm1_wdt_feed();
         fm1_input_scan();
-    } while ((uint32_t)(fm1_ticks() - start) < RESCUE_KEY_MS * 1000u * FM1_TICKS_PER_US);
+    } while ((uint32_t)(fm1_ticks() - start) < 50u * 1000u * FM1_TICKS_PER_US);
     return bootguard_manual(fm1_in.buttons);
 }
 

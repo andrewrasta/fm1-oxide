@@ -23,16 +23,25 @@
  */
 #include "../controls.h"
 #include <stdint.h>
+#include "fm1_cc.h"
 #include "fm1_time.h"
 #include "fm1_sys.h"
+#if !BOARD_SMK37
 #include "fm1_power.h"
+#endif
 #include "fm1_irq.h"
 #include "fm1_guard.h"
+#if BOARD_SMK37
+#include "smk_input.h"
+#else
 #include "fm1_input.h"
+#endif
 #include "fm1_timer.h"
 #include "fm1_lcd_hw.h"
 #include "fm1_audio.h"
+#if !BOARD_SMK37
 #include "fm1_adc.h"
+#endif
 #include "bootguard.h"
 
 bootguard_t bootguard __attribute__((section(".noinit")));
@@ -56,7 +65,9 @@ static volatile uint32_t fm1_ms;                /* milliseconds since power-on (
 #include "usb.c"
 
 /* ---- flash: read anywhere; erase / program only the update's staging area and the settings sector */
+#if !BOARD_SMK37
 #define FL_RANGE_OK(off, n) (FL_IN(off, n, FL_OTA_LO, FL_OTA_HI) || FL_IN(off, n, SETTINGS_AT, SETTINGS_AT + 0x1000u))
+#endif
 #include "fm1_flash.h"
 static uint8_t flash_ok;
 static int st_read(uint32_t off, void *dst, uint32_t n)
@@ -76,7 +87,14 @@ static int st_read(uint32_t off, void *dst, uint32_t n)
 }
 
 static uint8_t recovery_active;
+#if BOARD_SMK37
+#ifndef SMK_MODEL
+#define SMK_MODEL "SMK-37 Pro"
+#endif
+#define OTA_IDENTITY (recovery_active ? SMK_MODEL "_000" : FELUCCA_ID)
+#else
 #define OTA_IDENTITY (recovery_active ? "FM-1_000" : FELUCCA_ID)
+#endif
 #include "ota.c"
 static void recovery_poll(void);
 static uint32_t ota_now_ms(void) { return fm1_ms; }
@@ -263,6 +281,20 @@ static void platform_poll(void)
     }
     if (fm1_ms >= 30000u && bootguard.pending)
         bootguard_clear(&bootguard);            /* 30 s up: this firmware boots */
+#if BOARD_SMK37
+    {
+        static int32_t smk_vol = 2048;
+        int32_t dv = fm1_enc_take(0);
+        if (dv) {
+            smk_vol += dv * 128;
+            if (smk_vol < 0) smk_vol = 0;
+            if (smk_vol > 4096) smk_vol = 4096;
+            master_q12 = smk_vol;
+        }
+        (void)knob_avg;
+        (void)a;
+    }
+#else
     a = fm1_an.con ? (fm1_an.master_ok ? (int32_t)fm1_an.master : -1) : fm1_adc_read(FM1_ADC_MASTER);
     if (a >= 0) {                               /* (with the keys sensed, the scan converts the pot too) */
         uint32_t k10;
@@ -270,6 +302,7 @@ static void platform_poll(void)
         k10 = (uint32_t)(knob_avg / 16);
         master_q12 = (int32_t)((k10 * k10) >> 8);
     }
+#endif
 }
 
 #ifdef APP_EARLY_INIT
@@ -301,8 +334,10 @@ void fm1_cstart(void)
     extern uint32_t _pool_start[], _pool_end[], _rt_start[], _rt_end[], _rt_load[];
     uint32_t *s, *d, p3, boot_mode;
     fm1_time_init();
+#if !BOARD_SMK37
     fm1_power_init();                           /* the supplies as M-VAVE's firmware starts them, VDC14 1.60 V and
                                                  * SYSVDD 1.38 V with them (fm1_power.h: Melodee's, Optimist's) */
+#endif
     fm1_reset_reason();
     p3 = fm1_boot.p3_rst;
     fm1_wdt_arm(0x0D);
@@ -327,7 +362,9 @@ void fm1_cstart(void)
     lcd_init();
     lcd_fill(0, 0, 240, 240, C_BLACK);
     fm1_input_init();
+#if !BOARD_SMK37
     fm1_adc_init();
+#endif
     fm1_audio_init(abuf, HALF_WORDS, isr_alnk0, 3);   /* (abuf is zero: .bss) */
 #ifdef APP_EARLY_INIT
     APP_EARLY_INIT();                           /* the app's own peripherals, before the timer runs */

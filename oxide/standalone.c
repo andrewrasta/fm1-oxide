@@ -3,6 +3,9 @@
  * the persistent record layout adapted from Joakim Eriksson's FM-1 code. */
 #include <stdint.h>
 #define APP_SYSEX tape_sysex
+#if BOARD_SMK37
+#define SETTINGS_AT 0xAD000u                    /* SMK-37 safe VM sector (0x9D000..0xBAFFF) */
+#else
 #define APP_EARLY_INIT din_init
 #define APP_T5_POLL din_poll
 #define FM1_INPUT_ANALOG(c,r,v,d) analog_read(c,r,v,d)
@@ -13,15 +16,27 @@
 static void analog_read(uint32_t c, uint32_t r, uint32_t v, uint32_t d);
 static int analog_drive(uint32_t c, uint32_t r);
 static void din_poll(void);
+#endif
 #include "platform.c"
+#if !BOARD_SMK37
 #include "fm1_uart.h"
 #include "sense.c"
+#endif
 #include "oxide.c"
 
 /* Use the updater's conservative whole-app overlap check. This player
  * never inspects or manages add-on space itself. */
 static int ota_chip_key(uint32_t *key) { (void)key; return -1; }
-static uint32_t crc32(const uint8_t *p, uint32_t n) { return ota_crc32(0, p, n); }
+static uint32_t crc32(const uint8_t *p, uint32_t n)
+{
+    uint32_t c = 0xFFFFFFFFu, k;
+    while (n--) {
+        c ^= *p++;
+        for (k = 0; k < 8u; k++)
+            c = c & 1u ? (c >> 1) ^ 0xEDB88320u : c >> 1;
+    }
+    return ~c;
+}
 
 static volatile uint32_t ready;
 static void app_audio(int32_t *out, uint32_t n)
@@ -140,6 +155,26 @@ static void midi_event(uint8_t st, uint8_t a, uint8_t b)
     }
 }
 
+#if BOARD_SMK37
+static void read_din(void) {}
+/* Logical FM-1 BTN_OCT_DOWN..BTN_REC (0..13) -> SMK-37 physical button (0..17) */
+static const uint8_t SMK_BTN[14] = {4, 5, 14, 8, 9, 7, 13, 10, 12, 11, 6, 15, 16, 17};
+/* Logical FM-1 ENC_SELECT..ENC_PRESETS (0..6) -> SMK-37 physical encoder (1..7; 0 = master volume) */
+static const uint8_t SMK_ENC[7] = {1, 2, 4, 5, 6, 7, 3};
+static void led(uint32_t id, uint32_t on)
+{
+    if (id < 14u) fm1_led_key(SMK_BTN[id], on != 0);
+}
+static uint8_t held[37];
+static void key_event(uint32_t k, uint32_t velocity)
+{
+    if (k >= 37u || !!held[k] == !!velocity) return;
+    if (velocity) held[k] = (uint8_t)(48 + 12 * store.octave + (int32_t)k);
+    oxide_note(held[k], velocity);
+    midi_send(velocity ? 0x90 : 0x80, held[k], velocity);
+    if (!velocity) held[k] = 0;
+}
+#else
 /* MIDI jack. Latch DMA in TIMER5; parse messages on the main loop. */
 static volatile uint8_t din_bytes[512] __attribute__((aligned(16)));
 static void din_init(void)
@@ -204,6 +239,7 @@ static void key_event(uint32_t k, uint32_t velocity)
     midi_send(velocity ? 0x90 : 0x80, held[k], velocity);
     if (!velocity) held[k] = 0;
 }
+#endif
 
 static uint32_t now_ms(void) { return fm1_ms; }
 static char boot_log[80];
@@ -248,6 +284,11 @@ static void app_main(void)
     int32_t shown_octave = 99;
     uint32_t shown_deck = 2, shown_mode = 0;
     load_store();
+#if BOARD_SMK37
+    if (flash_ok)
+        smk_trim_load(fm1_xip_ptr(SMK_TRIM_FLASH));
+    (void)sensed;
+#else
     /* Permanent label light beneath the active and armed LED layers.
      * Include both octave buttons, but leave all 27 note keys to GLO. */
     for (uint32_t c = 0; c < FM1_NCOL; c++)
@@ -262,6 +303,7 @@ static void app_main(void)
     sense_cal_reset();
     fm1_an.drive = sn_cfg.drive;
     fm1_an.con = FM1_ADC_CON(7, 2);
+#endif
     rng_state ^= fm1_ticks();
     oxide_init(&hardware);
     RING_PUBLISH();
@@ -269,11 +311,36 @@ static void app_main(void)
     for (;;) {
         uint8_t st, a, b;
         uint32_t rel;
+#if !BOARD_SMK37
         sense_ev_t ev;
+#endif
         platform_poll();
         while (midi_get(&st, &a, &b)) midi_event(st, a, b);
         read_din();
-        uint32_t keys = fm1_in.notes, edges = (keys ^ previous) & ~sensed;
+        uint32_t keys = fm1_in.notes;
+#if BOARD_SMK37
+        uint32_t edges = keys ^ previous;
+        previous = keys;
+        for (uint32_t k = 0; k < 27u; k++) {
+            if (edges >> k & 1u) {
+                uint32_t v = fm1_in.key_vel[k] ? fm1_in.key_vel[k] : 100u;
+                key_event(k + 5u, (keys >> k & 1u) ? v : 0u);
+            }
+        }
+        {
+            int32_t ev;
+            while ((ev = smk_extkey_take()) >= 0)
+                key_event((uint32_t)ev >> 8, (uint32_t)ev & 0x7Fu);
+        }
+        uint32_t raw_rel = 0, raw_btn = fm1_input_edges(&raw_rel);
+        uint32_t buttons = 0;
+        rel = 0;
+        for (uint32_t k = 0; k < 14u; k++) {
+            if (raw_btn & (1u << SMK_BTN[k])) buttons |= 1u << k;
+            if (raw_rel & (1u << SMK_BTN[k])) rel |= 1u << k;
+        }
+#else
+        uint32_t edges = (keys ^ previous) & ~sensed;
         previous = keys;
         for (uint32_t k = 0; k < 27; k++) {
             if (edges >> k & 1u) key_event(k, keys >> k & 1u ? 100 : 0);
@@ -285,6 +352,7 @@ static void app_main(void)
             if (ev.type == EV_OFF) key_event(ev.key, 0);
         }
         uint32_t buttons = fm1_input_edges(&rel);
+#endif
         /* Dispatch the whole pair using the mode at the start of this scan.
          * A menu press must never transpose the keys or dirty settings. */
         uint32_t navigating = menu_open || menu_confirm;
@@ -314,7 +382,11 @@ static void app_main(void)
             led(BTN_OCT_UP, mode == 2 || store.octave > 0);
         }
         for (uint32_t k = ENC_SELECT; k <= ENC_PRESETS; k++) {
+#if BOARD_SMK37
+            int32_t clicks = fm1_enc_take(SMK_ENC[k]);
+#else
             int32_t clicks = fm1_enc_take(k);
+#endif
             if (clicks) oxide_ui(OX_TURN | k, clicks);
         }
         oxide_draw(full);

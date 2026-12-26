@@ -27,6 +27,9 @@ LDR = OUT / "loader"
 APP_XIP = 0x02000120                # app.bin offset 0 in the XIP map; the SPL jumps here
 APP_SLOT = fm1pkg_make.APP_SLOT
 PRODUCT = "FM-1_69433"  # OXIDE on a phone keypad; shared by the package and USB handshake
+BOARD = "fm1"
+BOARD_DEFS = {"fm1": [], "smk37": ["-DBOARD_SMK37=1"]}
+MODELS = {"pro": ("SMK-37 Pro", ""), "elite": ("SMK-37 Elite", "-elite"), "mke": ("MKE-P37", "-mke")}
 LOADER_LOAD = 0x01C0A800
 LOADER_NAME = b"usb_hid_ota.bin"    # the file name the SPL looks for
 DOCKER_IMAGE = os.environ.get("JIELI_DOCKER_IMAGE", "debian:bookworm-slim")
@@ -129,7 +132,7 @@ def ldr_wrap(image):
 def build_loader():
     LDR.mkdir(parents=True, exist_ok=True)
     src = FW / "loader"
-    flags = [*CFLAGS, "-Ifirmware/hal", "-Ifirmware/src"]
+    flags = [*CFLAGS, *BOARD_DEFS[BOARD], "-Ifirmware/hal", "-Ifirmware/src"]
     tc_all(("cc", "-c", src / "crt0_ldr.S", "-o", LDR / "crt0_ldr.o"),
            ("cc", *flags, "-c", src / "loader.c", "-o", LDR / "loader.o"))
     elf = LDR / "loader.elf"
@@ -158,7 +161,7 @@ def build_loader():
 # ---- app
 
 def build_app():
-    flags = [*CFLAGS, "-Ifirmware/hal", "-Ifirmware/src", "-Ifirmware/gen", "-Iout/chip",
+    flags = [*CFLAGS, *BOARD_DEFS[BOARD], "-Ifirmware/hal", "-Ifirmware/src", "-Ifirmware/gen", "-Iout/chip",
              f'-DFELUCCA_ID="{PRODUCT}"', '-DAPP_NAME="OXIDE"',
              "-mcpu=r3", "-mfprev1", "-ffp-contract=off"]
     cmds = [("cc", "-c", FW / "crt0.S", "-o", OUT / "crt0.o"),
@@ -168,6 +171,10 @@ def build_app():
     tc_all(*cmds)
     elf = OUT / "oxide.elf"
     ld = FW / "app.ld"
+    if APP_SLOT != 0x8DFBC:
+        txt = ld.read_text()
+        ld = OUT / "app.ld"
+        ld.write_text(txt.replace("LENGTH = 0x8DFBC", f"LENGTH = {APP_SLOT:#X}".replace("0X", "0x")))
     tc("pi32v2/bin/ld", "--gc-sections", "-e", "_start", "-T", ld, OUT / "crt0.o", OUT / "fm1_vec.o",
        OUT / "fm1_isr.o", OUT / "oxide.o", "-o", elf)
     for sect in ("text.bin", "data.bin", "ramtext.bin"):
@@ -287,9 +294,19 @@ def mmio_check():
 
 
 def main():
+    global PRODUCT, BOARD, APP_SLOT
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--board", choices=("fm1", "smk37"), default="fm1")
+    parser.add_argument("--model", choices=("pro", "elite", "mke"), default="pro")
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
+    BOARD = args.board
+    fm1pkg_make.set_board(BOARD)
+    APP_SLOT = fm1pkg_make.APP_SLOT
+    if BOARD == "smk37":
+        mname, _ = MODELS[args.model]
+        PRODUCT = f"{mname}_69433"
+        BOARD_DEFS["smk37"] = ["-DBOARD_SMK37=1", f'-DSMK_MODEL="{mname}"']
     for rel, sha in SDK_SHA256.items():
         if hashlib.sha256(fm1pkg_make.sdk_file(rel)).hexdigest() != sha:
             print(f"warning: SDK {rel} differs from AC79NN_SDK_V1.2.1")
@@ -303,7 +320,7 @@ def main():
         raise SystemExit("\n".join(errors))
     (OUT / "oxide.bin").write_bytes(image)
     (OUT / "oxide_xip.bin").write_bytes(b"\0" * 0x120 + image)
-    flash = fm1pkg_make.flash_image(image)
+    flash = fm1pkg_make.flash_image(image, fm1pkg_make.KEY)
     args.output.write_bytes(fm1pkg_make.ufw(flash, ota, PRODUCT))
 
 

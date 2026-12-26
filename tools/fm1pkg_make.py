@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Leo Kuroshita (@kurogedelic), Hügelton Instruments
-"""Build an FM-1 update package (.fwsc) from OXIDE and the Felucca update loader.
+"""Build an FM-1 / SMK-37 update package (.fwsc) from the Felucca app and update loader.
 
   flash.bin  head [0, 0x4000): flash header (JieLi SDK default values), JLFS
              entries, the SDK SPL (uboot.boot, Apache-2.0) and an isd_config
@@ -11,26 +11,66 @@
              eq_cfg_hw.bin, the region descriptors; SFC-encrypted with the chip key
   ota.bin    the Felucca update loader (firmware/loader)
 
-The SDK files come from the JieLi AC79 SDK (AC79_SDK).
+The SDK files come from the JieLi AC79 SDK (AC79_SDK, or --sdk).
 All integrity checks in the format are CRC16 (poly 0x1021, init 0).
+
+  fm1pkg_make.py APP.bin OTA.bin OUT.fwsc [--board fm1|smk37] [--product FM-1_9XY] [--sdk DIR]
+
+--board smk37 (M-Vave SMK-37 Pro, same AC791N, SPL and loader) selects the SMK flash layout: PRCT
+0x9D000 and the stock v016 region table (VM, BTIF, USRTRIM, USRFLASH, USR; see the fm1-to-smk37 guide).
 """
+import argparse
 import os
 import struct
+import zlib
 from pathlib import Path
 
 APP_SLOT = 0x8DFBC
+STUB_LEN = 0xEE0
+STUB_SIG = b"CRSTUB"
+BODY_MAX = 0x8C000
+MARK_OFF = 0x91FE0 - 0x4120
+MARK_MAGIC = 0x4D425243
+MARK_FORMAT = 1
+COMP_OFF = MARK_OFF + 20
+APP_CRC_FIXED = 0x4352
 FLASH_SIZE = 0x93000
-# the region descriptors after app.bin / cfg_tool.bin: (offset, size, flags, resvd, index, name16 or name), the
-# offsets ABSOLUTE flash offsets; the 16 name bytes after the names are SDK packer fields. size None: FLASH_SIZE
-REGIONS = [(0x93000, 352256, 0x12, 0x80, 0, bytes.fromhex("564d00ffffffffffffffffff00800000")),     # VM
-            (0, None, 0x92, 0x82, 0, bytes.fromhex("5052435400ffffffffffffff434f4445")),         # PRCT
+BOARD = "fm1"
+# the region descriptors after app.bin / cfg_tool.bin: (offset, size, flags, resvd, index, name16 or name).
+# The offsets are ABSOLUTE flash offsets. The 16 name bytes after the names are SDK packer fields.
+REGIONS = {
+    "fm1": [(0x93000, 352256, 0x12, 0x80, 0, bytes.fromhex("564d00ffffffffffffffffff00800000")),     # VM
+            (0, None, 0x92, 0x82, 0, bytes.fromhex("5052435400ffffffffffffff434f4445")),         # PRCT = FLASH_SIZE
             (0xE9000, 0x1000, 0x92, 0x80, 0, bytes.fromhex("4254494600ffffffffffffff4155544f")),  # BTIF
-            (0xEA000, 0x12000, 0x92, 0x81, 1, "USR")]
+            (0xEA000, 0x12000, 0x92, 0x81, 1, "USR")],
+    # SMK-37 Pro v016, exactly as the stock package (decrypted flash 0x4060..0x4100)
+    "smk37": [(0x9D000, 0x23000, 0x12, 0x81, 0, bytes.fromhex("564d00ffffffffffffffffff00800000")),    # VM
+              (0, None, 0x92, 0x82, 0, bytes.fromhex("5052435400ffffffffffffff434f4445")),        # PRCT = FLASH_SIZE
+              (0xC0000, 0x1000, 0x92, 0x82, 0, bytes.fromhex("4254494600ffffffffffffff4155544f")), # BTIF
+              (0xC1000, 0x1000, 0x92, 0x81, 0, bytes.fromhex("5553525452494d00ffffffffffffffff")), # USRTRIM
+              (0xC2000, 0x29000, 0x92, 0x81, 0, bytes.fromhex("555352464c41534800ffffffffffffff")), # USRFLASH
+              (0xF4000, 0xA000, 0x92, 0x81, 1, "USR")],
+}
+# per board: (FLASH_SIZE = PRCT = the end of what the update loader writes, APP_SLOT, default product)
+BOARDS = {"fm1": (0x93000, 0x8DFBC, "FM-1_900"),
+          "smk37": (0x9D000, 0x97400, "SMK-37 Pro_907")}   # SMK: the stock app is 0x974B8; build.py sets app.ld XIP
+
+
+def set_board(board):
+    """select the flash layout of a board ("fm1" default, "smk37")"""
+    global BOARD, FLASH_SIZE, APP_SLOT
+    if board not in BOARDS:
+        raise SystemExit(f"fm1pkg_make: unknown board {board!r} (fm1, smk37)")
+    BOARD = board
+    FLASH_SIZE, APP_SLOT, _ = BOARDS[board]
+
+
 KEY = 0x980F
 # flash header: JieLi SDK defaults (burner_size 544, VID "0.01", flash_size 0xFF000,
 # fs_ver 0x10, PID "AC791N_STORY"), plain, without its CRC
 FLASH_HDR = bytes.fromhex("20022f104cc900f00f001010a4ff4e5d0b41e0cd781dc856417fb367cf9f")
 UFW_CHIP = b"AC791N"
+SDK = None
 
 
 def _crc_table():
@@ -92,7 +132,7 @@ def key_blob(key):
 
 
 def sdk_file(rel):
-    root = Path(os.environ.get("AC79_SDK", ""))
+    root = Path(SDK or os.environ.get("AC79_SDK", ""))
     path = root / "cpu" / "wl82" / "tools" / rel
     try:
         return path.read_bytes()
@@ -100,8 +140,68 @@ def sdk_file(rel):
         raise SystemExit(f"fm1pkg_make: {path}: {e.strerror}. Set AC79_SDK to a JieLi AC79 SDK checkout.")
 
 
-def flash_image(app, key=KEY):
-    """Place the SDK configuration directly after the aligned instrument and samples."""
+def has_stub(app):
+    return len(app) >= STUB_LEN and app[8:8 + len(STUB_SIG)] == STUB_SIG
+
+
+def stub_version(app):
+    return struct.unpack_from("<H", app, 8 + len(STUB_SIG))[0] if has_stub(app) else None
+
+
+def marker(body):
+    """the 20-byte commit marker of a body (app.bin from STUB_LEN, padded to words)"""
+    m = struct.pack("<IIII", MARK_MAGIC, MARK_FORMAT, len(body), zlib.crc32(body))
+    return m + struct.pack("<I", zlib.crc32(m))
+
+
+def compensate(app, off, want):
+    """4 bytes for app[off:off + 4] (zero on entry) that make crc16(app) == want."""
+    tail = bytes(len(app) - off - 4)
+    need = crc16(app) ^ want
+    rows = []
+    for k in range(32):
+        e, m = crc16((1 << k).to_bytes(4, "little") + tail), 1 << k
+        for pe, pm in rows:
+            if e ^ pe < e:
+                e, m = e ^ pe, m ^ pm
+        if e:
+            rows.append((e, m))
+            rows.sort(reverse=True)
+    v = 0
+    for pe, pm in rows:
+        if need ^ pe < need:
+            need, v = need ^ pe, v ^ pm
+    if need:
+        raise SystemExit("fm1pkg_make: no compensation bytes give the fixed CRC-16")
+    return v.to_bytes(4, "little")
+
+
+def crc16_slow(data):
+    c = 0
+    for b in data:
+        c ^= b << 8
+        for _ in range(8):
+            c = ((c << 1) ^ 0x1021) & 0xFFFF if c & 0x8000 else c << 1
+    return c
+
+
+def commit(app, marker_of=marker):
+    body = app[STUB_LEN:]
+    body += b"\xFF" * (-len(body) % 4)
+    if len(body) > BODY_MAX:
+        raise SystemExit(f"the app body is {len(body)} B, the room below the marker's sector is {BODY_MAX} B")
+    if not body:
+        raise SystemExit("the app has a stub and no body")
+    a = bytearray(app[:STUB_LEN] + body + b"\xFF" * (APP_SLOT - STUB_LEN - len(body)))
+    a[MARK_OFF:MARK_OFF + 20] = marker_of(body)
+    a[COMP_OFF:COMP_OFF + 4] = bytes(4)
+    a[COMP_OFF:COMP_OFF + 4] = compensate(bytes(a), COMP_OFF, APP_CRC_FIXED)
+    if crc16_slow(a) != APP_CRC_FIXED:
+        raise SystemExit("fm1pkg_make: the compensated app.bin CRC-16 is wrong")
+    return bytes(a)
+
+
+def flash_image(app, key):
     spl = sdk_file("uboot.boot")                         # SDK SPL, BANKCB-encoded as in the SDK
     cfg_tool = sdk_file("cfg_tool.bin")
     eq = sdk_file("cfg/eq_cfg_hw.bin")
@@ -125,18 +225,16 @@ def flash_image(app, key=KEY):
     # ---- app area (plain first, then SFC)
     if len(app) > APP_SLOT:
         raise SystemExit(f"app is {len(app)} B, the slot is {APP_SLOT} B")
-    if len(app) % 16:
-        raise ValueError("app must be aligned to 16 bytes")
-    n = len(app)
-    blk = 0x120 + n + len(cfg_tool)                     # app_area_head block size
+    app = commit(app) if (BOARD == "fm1" and has_stub(app)) else app + b"\xFF" * (APP_SLOT - len(app))
+    blk = 0x120 + APP_SLOT + len(cfg_tool)              # app_area_head block size
     area = bytearray(b"\xFF" * blk)
-    area[0x120:0x120 + n] = app
-    area[0x120 + n:blk] = cfg_tool
-    ents = [entry(crc16(app), 0x120, n, 0x82, 0xFF, 0, "app.bin"),
-            entry(crc16(cfg_tool), 0x120 + n, len(cfg_tool), 0x82, 0xFF, 0, "cfg_tool.bin"),
+    area[0x120:0x120 + APP_SLOT] = app
+    area[0x120 + APP_SLOT:blk] = cfg_tool
+    ents = [entry(crc16(app), 0x120, APP_SLOT, 0x82, 0xFF, 0, "app.bin"),
+            entry(crc16(cfg_tool), 0x120 + APP_SLOT, len(cfg_tool), 0x82, 0xFF, 0, "cfg_tool.bin"),
             # region descriptors; the bytes after the names are SDK packer fields (VM size, "CODE", "AUTO")
             *(entry(0xFFFF, o, FLASH_SIZE if sz is None else sz, fl, rs, ix, nm)
-              for o, sz, fl, rs, ix, nm in REGIONS)]
+              for o, sz, fl, rs, ix, nm in REGIONS[BOARD])]
     area[32:32 + len(b"".join(ents))] = b"".join(ents)
     area[0:32] = entry(crc16(area[32:blk]), 0x02000120, blk, 0x83, 0xFF, 0, "app_area_head")
     # nested cfg directory right after the block: SDK default EQ table
@@ -189,3 +287,26 @@ def ufw(flash, ota, product):
         raw += logical[i * 0x2F:(i + 1) * 0x2F] + bytes([m])
     raw += logical[20 * 0x2F:]
     return bytes(raw)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("app", type=Path)
+    ap.add_argument("ota", type=Path)
+    ap.add_argument("out", type=Path)
+    ap.add_argument("--board", choices=sorted(BOARDS), default="fm1")
+    ap.add_argument("--product", help="package identity (default: FM-1_900; smk37: SMK-37 Pro_907)")
+    ap.add_argument("--key", type=lambda s: int(s, 0), default=KEY)
+    ap.add_argument("--sdk", type=Path, help="JieLi AC79 SDK checkout (default: $AC79_SDK)")
+    a = ap.parse_args()
+    global SDK
+    SDK = a.sdk
+    set_board(a.board)
+    a.product = a.product or BOARDS[a.board][2]
+    pkg = ufw(flash_image(a.app.read_bytes(), a.key), a.ota.read_bytes(), a.product)
+    a.out.write_bytes(pkg)
+    print(f"package {a.out}: {len(pkg)} B, identity {a.product}, chip key {a.key:#06x}")
+
+
+if __name__ == "__main__":
+    main()
