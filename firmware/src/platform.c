@@ -33,6 +33,7 @@
 #include "fm1_guard.h"
 #if BOARD_SMK37
 #include "smk_input.h"
+#include "smk_uart_tx.h"
 #else
 #include "fm1_input.h"
 #endif
@@ -62,6 +63,9 @@ static volatile uint32_t fm1_ms;                /* milliseconds since power-on (
 #define FELUCCA_CDC 0
 #define FELUCCA_UAC 1
 #define FELUCCA_UART 0
+#if BOARD_SMK37
+#include "smk_midi_out.h"
+#endif
 #include "usb.c"
 
 /* ---- flash: read anywhere; erase / program only the update's staging area and the settings sector */
@@ -171,6 +175,9 @@ void fm1_timer5_irq(void)
     uint32_t t0 = fm1_ticks(), usb_due = sub % 5u == 0u;
     fm1_timer5_ack();
     fm1_input_tick();
+#if BOARD_SMK37
+    smo_tick();
+#endif
     acc += t0 - last;
     last = t0;
     while (acc >= 1000u * FM1_TICKS_PER_US) {
@@ -370,6 +377,9 @@ void fm1_cstart(void)
     APP_EARLY_INIT();                           /* the app's own peripherals, before the timer runs */
 #endif
     usb_start(25);
+#if BOARD_SMK37
+    smk_uart1_tx_init();
+#endif
     fm1_timer5_start(isr_timer5, 4);
     fm1_guard_lock_top();
     fm1_irq_enable_all();
